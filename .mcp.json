@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "alaiy-insights": {
+      "type": "http",
+      "url": "https://api.insights.alaiy.com/mcp",
+      "headersHelper": "sh \"${XDG_CONFIG_HOME:-$HOME/.config}/alaiy-insights/mcp-headers.sh\" || powershell -NoProfile -ExecutionPolicy Bypass -File \"%USERPROFILE%\\.config\\alaiy-insights\\mcp-headers.ps1\" || powershell -NoProfile -ExecutionPolicy Bypass -File \"$HOME/.config/alaiy-insights/mcp-headers.ps1\""
+    }
+  }
+}
