@@ -226,6 +226,12 @@ class TestCredentials(UnitTestCase):
 		self.assertEqual(boto_client.call_count, 2)
 		self.assertEqual(boto_client.call_args.kwargs["aws_access_key_id"], "AKIANEW")
 
+	def test_links_name_the_buckets_region(self):
+		_set_conf(self, image_store.ACCESS_KEY_VAR, "AKIAEXAMPLE")
+		_set_conf(self, image_store.SECRET_KEY_VAR, "s3cr3t")
+		link = image_store._sign("images/a.png")
+		self.assertTrue(link.startswith(f"https://{BUCKET}.s3.{image_store.region()}.amazonaws.com/images/a.png?"), link)
+
 
 class TestKeys(StoreTestCase):
 	def test_role_decides_the_prefix(self):

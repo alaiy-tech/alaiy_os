@@ -210,7 +210,7 @@ def client():
 				"s3",
 				region_name=region(),
 				endpoint_url=endpoint,
-				config=Config(retries={"max_attempts": max_attempts(), "mode": "standard"}),
+				config=Config(retries={"max_attempts": max_attempts(), "mode": "standard"}, s3={"addressing_style": "virtual"}),
 				**creds,
 			)
 	return _clients[key]
