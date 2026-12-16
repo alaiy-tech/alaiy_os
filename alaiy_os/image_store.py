@@ -42,6 +42,8 @@ environment on its own.
 """
 
 import hashlib
+import io
+import json
 import os
 import threading
 
@@ -297,18 +299,105 @@ def is_local_url(url):
 	return bool(url) and url.startswith("/files/")
 
 
+# ── format ────────────────────────────────────────────────────────────────────
+
+JPEG_QUALITY = 88
+WEBP_QUALITY = 90
+
+# Text an image carries for the code that made it (the photo editor records its recipe
+# this way). PNG keeps it as text chunks; JPEG and WebP have no such thing, so it rides
+# as JSON in a JPEG comment or the WebP XMP field behind this marker.
+_TEXT_MARKER = b"alaiy-image-text:"
+
+
+def compact(file_name, content, media_type):
+	"""The bytes to store for a produced image: `(file_name, content, media_type)`.
+
+	Photos are stored as JPEG, and images with real transparency (cutouts) as WebP with
+	alpha, never as full-size PNG. A JPEG is kept byte for byte, since re-encoding only
+	loses quality. Anything Pillow cannot read, and animations, pass through unchanged:
+	this decides a format, it never refuses an image. The file name's extension follows
+	the format chosen.
+	"""
+	from PIL import Image, ImageOps
+
+	try:
+		image = Image.open(io.BytesIO(content))
+		image.load()
+	except Exception:
+		return file_name, content, media_type
+	if getattr(image, "n_frames", 1) > 1:
+		return file_name, content, media_type
+	stem = os.path.splitext(file_name or "image")[0]
+	if image.format == "JPEG":
+		return f"{stem}.jpg", content, "image/jpeg"
+
+	text = {k: v for k, v in getattr(image, "text", {}).items() if isinstance(v, str)}
+	icc = image.info.get("icc_profile")
+	image = ImageOps.exif_transpose(image)
+	transparent = _has_transparency(image)
+
+	buffer = io.BytesIO()
+	options = {"icc_profile": icc} if icc else {}
+	if transparent:
+		image = image.convert("RGBA")
+		if text:
+			options["xmp"] = _TEXT_MARKER + json.dumps(text).encode("utf-8")
+		image.save(buffer, format="WEBP", quality=WEBP_QUALITY, alpha_quality=100, method=4, **options)
+		ext, media_type = ".webp", "image/webp"
+	else:
+		image = image.convert("RGB")
+		if text:
+			options["comment"] = _TEXT_MARKER + json.dumps(text).encode("utf-8")
+		image.save(buffer, format="JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True, **options)
+		ext, media_type = ".jpg", "image/jpeg"
+
+	return f"{stem}{ext}", buffer.getvalue(), media_type
+
+
+def _has_transparency(image):
+	if image.mode in ("RGBA", "LA", "PA"):
+		return image.getchannel("A").getextrema()[0] < 255
+	if "transparency" in image.info:
+		return image.convert("RGBA").getchannel("A").getextrema()[0] < 255
+	return False
+
+
+def text_of(content):
+	"""The text an image carries, as `{key: value}`, whatever format it was stored in:
+	PNG text chunks, or what `compact` moved into a JPEG comment or WebP XMP. {} when
+	there is none or the bytes are not an image."""
+	from PIL import Image
+
+	try:
+		image = Image.open(io.BytesIO(content))
+	except Exception:
+		return {}
+	for raw in (image.info.get("comment"), image.info.get("xmp")):
+		if isinstance(raw, str):
+			raw = raw.encode("utf-8")
+		if isinstance(raw, bytes) and raw.startswith(_TEXT_MARKER):
+			try:
+				return json.loads(raw[len(_TEXT_MARKER) :])
+			except ValueError:
+				return {}
+	return {k: v for k, v in getattr(image, "text", {}).items() if isinstance(v, str)}
+
+
 # ── writing ───────────────────────────────────────────────────────────────────
 
 
 def save(file_name, content, media_type, category=None, metadata=None):
 	"""Store produced image bytes and return the URL to record on the listing row.
 
-	S3 when a bucket is configured. Otherwise, and if S3 refuses the object after its
-	retries, a standalone public Frappe File, which is what the pipeline did before and
-	what a dev site or CI still wants. Standalone -- attached to no document -- because the
-	image belongs to the run that produced it, not to the product it came from.
+	The image is compacted first (see `compact`). Then S3 when a bucket is configured.
+	Otherwise, and if S3 refuses the object after its retries, a standalone public
+	Frappe File, which is what the pipeline did before and what a dev site or CI still
+	wants. Standalone -- attached to no document -- because the image belongs to the run
+	that produced it, not to the product it came from.
 	"""
-	stored = upload(file_name, content, media_type, category=category, metadata=metadata)
+	file_name, content, media_type = compact(file_name, content, media_type)
+	stored = _upload(file_name, content, media_type, category, metadata)
 	if stored:
 		return stored
 
@@ -318,11 +407,16 @@ def save(file_name, content, media_type, category=None, metadata=None):
 
 
 def upload(file_name, content, media_type, category=None, metadata=None):
-	"""Store image bytes in the bucket and return the object's URL, or None.
+	"""Compact image bytes (see `compact`), store them in the bucket and return the
+	object's URL, or None.
 
 	None means "this site does not use S3", or that the upload failed after its retries
 	(logged): either way the caller keeps the image some other way.
 	"""
+	return _upload(*compact(file_name, content, media_type), category, metadata)
+
+
+def _upload(file_name, content, media_type, category, metadata):
 	if not enabled():
 		return None
 	return _put(key_for(file_name, category), file_name, content, media_type, category, metadata)
