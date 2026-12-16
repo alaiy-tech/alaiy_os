@@ -80,11 +80,13 @@ PUBLIC_BASE_VAR = "IMAGE_S3_PUBLIC_BASE_URL"
 
 # The kinds of image the pipeline produces, and the key prefix each lands under, so a
 # reviewer and a lifecycle rule can tell them apart without opening them. `promoted` is
-# a local File moved to the bucket when it was first shared.
+# a local File moved to the bucket when it was first shared; `supplier` is a photo a
+# supplier sent, such as one imported from a spreadsheet.
 GENERATED = "generated"
 TRANSLATED = "translated"
 PROMOTED = "promoted"
-CATEGORIES = (GENERATED, TRANSLATED, PROMOTED)
+SUPPLIER = "supplier"
+CATEGORIES = (GENERATED, TRANSLATED, PROMOTED, SUPPLIER)
 
 _RETRYABLE_CODES = {
 	"InternalError",
@@ -400,10 +402,19 @@ def save(file_name, content, media_type, category=None, metadata=None):
 	stored = _upload(file_name, content, media_type, category, metadata)
 	if stored:
 		return stored
+	return _save_local(file_name, content)
 
-	from frappe.utils.file_manager import save_file
 
-	return save_file(file_name, content, None, None, is_private=0).file_url
+def _save_local(file_name, content):
+	"""A standalone public File for these bytes; its URL.
+
+	Inserted directly, not through `frappe.utils.file_manager.save_file`: that helper
+	writes the bytes to disk itself and then inserts a File, whose own insert writes
+	them again under a suffixed name, so every image left a second copy on disk that
+	no record points to.
+	"""
+	file = frappe.get_doc({"doctype": "File", "file_name": file_name, "content": content, "is_private": 0})
+	return file.insert(ignore_permissions=True).file_url
 
 
 def upload(file_name, content, media_type, category=None, metadata=None):
