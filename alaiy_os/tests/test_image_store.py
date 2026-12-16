@@ -22,6 +22,7 @@ A URL that is not ours passes through untouched.
 No network and no bucket: the S3 client is a stub that records what it was asked.
 """
 
+import io
 import os
 import unittest
 from unittest.mock import patch
@@ -415,6 +416,80 @@ class TestSave(StoreTestCase):
 			with patch.object(frappe, "log_error"):
 				url = image_store.save("listing-main-abcd.png", PNG, "image/png")
 		self.assertEqual(url, "/files/listing-main-abcd.png")
+
+
+def _png(mode="RGB", alpha=255, text=None):
+	from PIL import Image, PngImagePlugin
+
+	color = (200, 50, 50, alpha) if mode == "RGBA" else (200, 50, 50)
+	info = PngImagePlugin.PngInfo()
+	for key, value in (text or {}).items():
+		info.add_text(key, value)
+	buffer = io.BytesIO()
+	Image.new(mode, (64, 64), color).save(buffer, format="PNG", pnginfo=info)
+	return buffer.getvalue()
+
+
+def _format(content):
+	from PIL import Image
+
+	return Image.open(io.BytesIO(content)).format
+
+
+class TestCompact(StoreTestCase):
+	"""A produced image is stored small: never as a full-size PNG."""
+
+	def test_an_opaque_png_is_stored_as_jpeg(self):
+		image_store.save("listing-enhanced-abcd.png", _png(), "image/png")
+		put = self.s3.puts[0]
+		self.assertEqual(_format(put["Body"]), "JPEG")
+		self.assertEqual(put["ContentType"], "image/jpeg")
+		self.assertTrue(put["Key"].endswith(".jpg"))
+
+	def test_a_png_with_transparency_is_stored_as_webp_with_alpha(self):
+		from PIL import Image
+
+		image_store.save("listing-cutout-abcd.png", _png("RGBA", alpha=0), "image/png")
+		put = self.s3.puts[0]
+		self.assertEqual(put["ContentType"], "image/webp")
+		self.assertTrue(put["Key"].endswith(".webp"))
+		stored = Image.open(io.BytesIO(put["Body"]))
+		self.assertEqual(stored.format, "WEBP")
+		self.assertEqual(stored.convert("RGBA").getchannel("A").getextrema()[0], 0)
+
+	def test_an_rgba_png_that_is_fully_opaque_is_stored_as_jpeg(self):
+		image_store.save("listing-worn-abcd.png", _png("RGBA", alpha=255), "image/png")
+		self.assertEqual(self.s3.puts[0]["ContentType"], "image/jpeg")
+
+	def test_a_jpeg_is_stored_byte_for_byte(self):
+		from PIL import Image
+
+		buffer = io.BytesIO()
+		Image.new("RGB", (64, 64), (1, 2, 3)).save(buffer, format="JPEG", quality=95)
+		image_store.save("listing-worn-abcd.jpg", buffer.getvalue(), "image/jpeg")
+		self.assertEqual(self.s3.puts[0]["Body"], buffer.getvalue())
+
+	def test_bytes_that_are_not_an_image_pass_through(self):
+		image_store.save("listing-main-abcd.png", PNG, "image/png")
+		self.assertEqual(self.s3.puts[0]["Body"], PNG)
+		self.assertTrue(self.s3.puts[0]["Key"].endswith(".png"))
+
+	def test_text_recorded_in_a_png_survives_as_jpeg_and_as_webp(self):
+		text = {"edit": '{"zoom": 1.2}', "edited_from": "/files/a.png"}
+		image_store.save("listing-edited-abcd.png", _png(text=text), "image/png")
+		image_store.save("listing-cutout-abcd.png", _png("RGBA", alpha=0, text=text), "image/png")
+		self.assertEqual(image_store.text_of(self.s3.puts[0]["Body"]), text)
+		self.assertEqual(image_store.text_of(self.s3.puts[1]["Body"]), text)
+
+	def test_a_local_fallback_is_compacted_too(self):
+		self.s3 = FakeS3(fail_code="AccessDenied", fail_times=99)
+		with patch("frappe.utils.file_manager.save_file") as save_file:
+			save_file.return_value = frappe._dict(file_url="/files/x.jpg")
+			with patch.object(frappe, "log_error"):
+				image_store.save("listing-enhanced-abcd.png", _png(), "image/png")
+		name, content = save_file.call_args.args[:2]
+		self.assertEqual(name, "listing-enhanced-abcd.jpg")
+		self.assertEqual(_format(content), "JPEG")
 
 
 class TestFetchableUrl(StoreTestCase):
