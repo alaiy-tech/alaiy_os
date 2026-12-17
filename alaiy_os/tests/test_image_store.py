@@ -400,19 +400,18 @@ class TestSave(StoreTestCase):
 	"""What the image pipelines call. They must not know which backend answered."""
 
 	def test_save_stores_in_s3_and_returns_the_object_url(self):
-		with patch("frappe.utils.file_manager.save_file") as save_file:
+		with patch.object(image_store, "_save_local") as save_local:
 			url = image_store.save(
 				"listing-main-abcd.png", PNG, "image/png", category=image_store.GENERATED, metadata={"sku": "SKU-1"}
 			)
-		self.assertFalse(save_file.called, "a configured bucket must not also write local disk")
+		self.assertFalse(save_local.called, "a configured bucket must not also write local disk")
 		self.assertEqual(url, image_store.object_url(self.s3.puts[0]["Key"]))
 		self.assertTrue(self.s3.puts[0]["Key"].startswith("images/generated/"))
 
 	def test_a_refused_upload_falls_back_to_a_local_file(self):
 		"""The pixels cost real money; keeping them locally beats losing them."""
 		self.s3 = FakeS3(fail_code="AccessDenied", fail_times=99)
-		with patch("frappe.utils.file_manager.save_file") as save_file:
-			save_file.return_value = frappe._dict(file_url="/files/listing-main-abcd.png")
+		with patch.object(image_store, "_save_local", return_value="/files/listing-main-abcd.png"):
 			with patch.object(frappe, "log_error"):
 				url = image_store.save("listing-main-abcd.png", PNG, "image/png")
 		self.assertEqual(url, "/files/listing-main-abcd.png")
@@ -483,11 +482,10 @@ class TestCompact(StoreTestCase):
 
 	def test_a_local_fallback_is_compacted_too(self):
 		self.s3 = FakeS3(fail_code="AccessDenied", fail_times=99)
-		with patch("frappe.utils.file_manager.save_file") as save_file:
-			save_file.return_value = frappe._dict(file_url="/files/x.jpg")
+		with patch.object(image_store, "_save_local", return_value="/files/x.jpg") as save_local:
 			with patch.object(frappe, "log_error"):
 				image_store.save("listing-enhanced-abcd.png", _png(), "image/png")
-		name, content = save_file.call_args.args[:2]
+		name, content = save_local.call_args.args[:2]
 		self.assertEqual(name, "listing-enhanced-abcd.jpg")
 		self.assertEqual(_format(content), "JPEG")
 
@@ -536,13 +534,30 @@ class TestViewableUrl(StoreTestCase):
 		self.assertEqual(len(self.s3.presigned), 1)
 
 
+class TestSavedOnce(NoBucketTestCase):
+	"""One saved image is one file on disk and one File record, not a second copy
+	under a suffixed name that nothing points to."""
+
+	def test_a_local_save_writes_one_file(self):
+		stem = f"listing-enhanced-once{frappe.generate_hash(length=8)}"
+		folder = frappe.get_site_path("public", "files")
+		self.addCleanup(lambda: [os.remove(os.path.join(folder, f)) for f in os.listdir(folder) if f.startswith(stem)])
+		self.addCleanup(frappe.db.rollback)
+
+		url = image_store.save(f"{stem}.png", _png(), "image/png")
+
+		on_disk = sorted(f for f in os.listdir(folder) if f.startswith(stem))
+		self.assertEqual(on_disk, [os.path.basename(url)])
+		self.assertEqual(frappe.db.count("File", {"file_url": url}), 1)
+		self.assertEqual(frappe.db.count("File", {"file_name": ["like", f"{stem}%"]}), 1)
+
+
 class TestLocalFallback(NoBucketTestCase):
 	def test_without_a_bucket_save_writes_a_file_as_before(self):
-		with patch("frappe.utils.file_manager.save_file") as save_file:
-			save_file.return_value = frappe._dict(file_url="/files/listing-main-abcd.png")
+		with patch.object(image_store, "_save_local", return_value="/files/listing-main-abcd.png") as save_local:
 			url = image_store.save("listing-main-abcd.png", PNG, "image/png")
 		self.assertEqual(url, "/files/listing-main-abcd.png")
-		self.assertTrue(save_file.called)
+		self.assertTrue(save_local.called)
 
 	def test_without_a_bucket_nothing_is_treated_as_stored(self):
 		url = f"https://{BUCKET}.s3.{REGION}.amazonaws.com/images/generated/x.png"
